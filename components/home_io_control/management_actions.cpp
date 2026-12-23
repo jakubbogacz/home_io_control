@@ -318,8 +318,56 @@ concept EncodeTakesScratch = requires(Base &base) { base.encode_list_service_res
 /// Only the specialization matching the installed base is ever instantiated (the `Base`
 /// parameter keeps the `override` checks dependent), and both forms forward to
 /// `build_list_response()`, which the concrete descriptor implements.
-template<bool TakesScratch, typename Base = api::UserServiceDescriptor> class EncodeListAdapter : public Base {
+/// True when the installed ESPHome's `UserServiceDescriptor` takes the action's key in its constructor and has one
+/// `execute_service(request, action_call_id, return_response)` (2026.12 and later; the server matches the key
+/// itself). Older releases have a default constructor and `execute_service(request)`, plus
+/// `execute_service(request, action_call_id)` when action responses are compiled in.
+template<typename Base>
+concept ExecuteTakesCallInfo = requires(Base &base, const api::ExecuteServiceRequest &request) {
+  base.execute_service(request, uint32_t{}, bool{});
+};
+
+/// @brief Bridges the version-dependent constructor and `execute_service` signatures of `UserServiceDescriptor`.
+///
+/// Only the specialization matching the installed base is instantiated. Both take the action's key and forward a
+/// request to `run_request()`, which the concrete descriptor implements; the call id and the response flag are
+/// unused because no management action returns a response.
+template<bool TakesCallInfo, typename Base = api::UserServiceDescriptor> class ExecuteAdapter : public Base {
  public:
+  explicit ExecuteAdapter(uint32_t /*key*/) {}
+
+  bool execute_service(const api::ExecuteServiceRequest &request) override { return this->run_request(request); }
+
+#ifdef USE_API_USER_DEFINED_ACTION_RESPONSES
+  bool execute_service(const api::ExecuteServiceRequest &request, uint32_t /*action_call_id*/) override {
+    return this->run_request(request);
+  }
+#endif
+
+ protected:
+  virtual bool run_request(const api::ExecuteServiceRequest &request) = 0;
+};
+
+template<typename Base> class ExecuteAdapter<true, Base> : public Base {
+ public:
+  explicit ExecuteAdapter(uint32_t key) : Base(key) {}
+
+  bool execute_service(const api::ExecuteServiceRequest &request, uint32_t /*action_call_id*/,
+                       bool /*return_response*/) override {
+    return this->run_request(request);
+  }
+
+ protected:
+  virtual bool run_request(const api::ExecuteServiceRequest &request) = 0;
+};
+
+/// The `UserServiceDescriptor` of the installed ESPHome with its constructor and `execute_service` bridged.
+using ExecuteBase = ExecuteAdapter<ExecuteTakesCallInfo<api::UserServiceDescriptor>>;
+
+template<bool TakesScratch, typename Base = ExecuteBase> class EncodeListAdapter : public Base {
+ public:
+  using Base::Base;
+
   api::ListEntitiesServicesResponse encode_list_service_response() override { return this->build_list_response(); }
 
  protected:
@@ -328,6 +376,8 @@ template<bool TakesScratch, typename Base = api::UserServiceDescriptor> class En
 
 template<typename Base> class EncodeListAdapter<true, Base> : public Base {
  public:
+  using Base::Base;
+
   api::ListEntitiesServicesResponse encode_list_service_response(std::span<char> /*scratch*/) override {
     return this->build_list_response();
   }
@@ -349,26 +399,24 @@ template<typename Base> class EncodeListAdapter<true, Base> : public Base {
 /// public methods on it, so no friend declaration into the hub is needed. Adding action
 /// N+1 is therefore a new register_user_service() call in register_actions(), not a new
 /// descriptor class.
-class ManagementServiceDescriptor : public EncodeListAdapter<EncodeTakesScratch<api::UserServiceDescriptor>> {
+class ManagementServiceDescriptor : public EncodeListAdapter<EncodeTakesScratch<ExecuteBase>> {
  public:
   ManagementServiceDescriptor(const char *name, std::vector<const char *> arg_names,
                               std::function<void(const api::ExecuteServiceRequest &)> callback)
-      : name_(name), key_(fnv1_hash(name)), arg_names_(std::move(arg_names)), callback_(std::move(callback)) {}
+      : EncodeListAdapter(fnv1_hash(name)),
+        name_(name),
+        action_key_(fnv1_hash(name)),
+        arg_names_(std::move(arg_names)),
+        callback_(std::move(callback)) {}
 
-  bool execute_service(const api::ExecuteServiceRequest &request) override {
-    if (request.key != this->key_ || request.args.size() != this->arg_names_.size())
+ protected:
+  bool run_request(const api::ExecuteServiceRequest &request) override {
+    if (request.key != this->action_key_ || request.args.size() != this->arg_names_.size())
       return false;
     this->callback_(request);
     return true;
   }
 
-#ifdef USE_API_USER_DEFINED_ACTION_RESPONSES
-  bool execute_service(const api::ExecuteServiceRequest &request, uint32_t) override {
-    return this->execute_service(request);
-  }
-#endif
-
- protected:
   /// Wrap a literal in whatever string type the message field uses: StringRef on older
   /// ESPHome, ProgmemStringRef (explicit from StringRef, not assignable) on newer.
   template<typename T> static T make_ref(const char *s) {
@@ -384,7 +432,7 @@ class ManagementServiceDescriptor : public EncodeListAdapter<EncodeTakesScratch<
   api::ListEntitiesServicesResponse build_list_response() override {
     api::ListEntitiesServicesResponse response;
     response.name = make_ref<decltype(response.name)>(this->name_);
-    response.key = this->key_;
+    response.key = this->action_key_;
     response.supports_response = api::enums::SUPPORTS_RESPONSE_NONE;
     response.args.init(this->arg_names_.size());
     for (const char *arg_name : this->arg_names_) {
@@ -396,7 +444,7 @@ class ManagementServiceDescriptor : public EncodeListAdapter<EncodeTakesScratch<
   }
 
   const char *name_;
-  uint32_t key_;
+  uint32_t action_key_;
   std::vector<const char *> arg_names_;
   std::function<void(const api::ExecuteServiceRequest &)> callback_;
 };
