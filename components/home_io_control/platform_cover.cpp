@@ -201,6 +201,21 @@ void IOHomeCover::control(const cover::CoverCall &call) {
     // (used for devices like horizontal awnings where the IO convention is reversed)
     const uint8_t io_pos = invert ? detail::round_percent(ha_pos) : detail::round_percent(1.0F - ha_pos);
 
+    // Exterior venetian blinds reset their slats on a height-only EXECUTE, so a height change
+    // loses the angle the user set. Send the last known slat angle with the height in the same
+    // command, unless the blind goes fully open (the slats are stowed there anyway).
+    if (this->supports_tilt() && io_pos != (invert ? 100 : 0)) {
+      const auto *dev = this->parent_->get_device(this->device_id_);
+      float const keep = dev != nullptr ? effective_tilt(*dev) : UNKNOWN_POSITION;
+      if (keep != UNKNOWN_POSITION) {
+        auto const tilt = static_cast<uint8_t>(detail::whole_percent(keep));
+        this->parent_->apply_optimistic_target(this->device_id_, io_pos);
+        this->parent_->apply_optimistic_tilt(this->device_id_, tilt);
+        this->parent_->queue_set_device_position_and_tilt(this->device_id_, io_pos, tilt);
+        return;
+      }
+    }
+
     this->parent_->apply_optimistic_target(this->device_id_, io_pos);
     this->parent_->queue_set_device_position(this->device_id_, io_pos);
   }

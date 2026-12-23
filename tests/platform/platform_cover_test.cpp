@@ -62,6 +62,18 @@ class MockHub : public test::MockPlatformHubBase {
     last_set_position_ = position;
     queued_operations_.push_back({PendingOperationType::SET_POSITION, device_id, position});
   }
+  void queue_set_device_position_and_tilt(const std::string &device_id, uint8_t position,
+                                          uint8_t tilt_percent) override {
+    last_set_device_id_ = device_id;
+    last_set_position_ = position;
+    last_set_tilt_ = tilt_percent;
+    PendingOperation op{};
+    op.type = PendingOperationType::SET_POSITION_AND_TILT;
+    op.device_id = device_id;
+    op.position = position;
+    op.tilt = tilt_percent;
+    queued_operations_.push_back(op);
+  }
   bool queue_device_command(const std::string &device_id, CoverCommand cmd) override {
     last_set_device_id_ = device_id;
     PendingOperation op{};
@@ -430,14 +442,70 @@ TEST(PlatformCover, ControlCombinedPositionAndTiltAppliesOptimisticTargetImmedia
   call.set_tilt(0.5f);
   cover.control(call);
 
-  // Note: MockHub doesn't override queue_set_device_position_and_tilt() (unlike the other
-  // queue_* methods), so this only verifies the optimistic-target side effect, not queuing.
   const auto *dev = hub.get_device("ABC123");
   ASSERT_NE(dev, nullptr);
   EXPECT_FLOAT_EQ(effective_target(*dev), 75.0f)
       << "the combined position+tilt branch should apply the optimistic target immediately, same as position-only";
   EXPECT_FALSE(effective_is_stopped(*dev));
   EXPECT_EQ(dev->target, UNKNOWN_POSITION) << "the prediction must not be written into the observed target";
+}
+
+// Exterior venetian blinds reset their slats on a height-only EXECUTE; a height change from HA
+// carries the last known slat angle along so the angle survives the move.
+TEST(PlatformCover, PositionOnlyChangeKeepsTheKnownTiltOnAVenetianBlind) {
+  MockHub hub;
+  TestableCover cover;
+  cover.set_parent(&hub);
+  cover.set_device_id("ABC123");
+  cover.set_device_type(DeviceType::EXTERIOR_VENETIAN_BLIND);
+  hub.add_device("ABC123", {DeviceType::EXTERIOR_VENETIAN_BLIND, 0});
+  hub.get_device("ABC123")->tilt = 40.0f;
+
+  CoverCall call(&cover);
+  call.set_position(0.5f);
+  cover.control(call);
+
+  ASSERT_FALSE(hub.queued_operations().empty());
+  const auto &op = hub.queued_operations().back();
+  EXPECT_EQ(op.type, PendingOperationType::SET_POSITION_AND_TILT) << "height change should carry the slat angle";
+  EXPECT_EQ(op.position, 50u);
+  EXPECT_EQ(op.tilt, 40u) << "the last known slat angle should be sent with the height";
+}
+
+TEST(PlatformCover, PositionOnlyFullyOpenSendsNoTilt) {
+  MockHub hub;
+  TestableCover cover;
+  cover.set_parent(&hub);
+  cover.set_device_id("ABC123");
+  cover.set_device_type(DeviceType::EXTERIOR_VENETIAN_BLIND);
+  hub.add_device("ABC123", {DeviceType::EXTERIOR_VENETIAN_BLIND, 0});
+  hub.get_device("ABC123")->tilt = 40.0f;
+
+  CoverCall call(&cover);
+  call.set_position(1.0f);
+  cover.control(call);
+
+  ASSERT_FALSE(hub.queued_operations().empty());
+  EXPECT_EQ(hub.queued_operations().back().type, PendingOperationType::SET_POSITION)
+      << "fully open stows the slats, so no angle is sent";
+  EXPECT_EQ(hub.queued_operations().back().position, 0u);
+}
+
+TEST(PlatformCover, PositionOnlyWithUnknownTiltSendsPositionOnly) {
+  MockHub hub;
+  TestableCover cover;
+  cover.set_parent(&hub);
+  cover.set_device_id("ABC123");
+  cover.set_device_type(DeviceType::EXTERIOR_VENETIAN_BLIND);
+  hub.add_device("ABC123", {DeviceType::EXTERIOR_VENETIAN_BLIND, 0});
+
+  CoverCall call(&cover);
+  call.set_position(0.5f);
+  cover.control(call);
+
+  ASSERT_FALSE(hub.queued_operations().empty());
+  EXPECT_EQ(hub.queued_operations().back().type, PendingOperationType::SET_POSITION)
+      << "with no known slat angle there is nothing to keep";
 }
 
 TEST(PlatformCover, ControlSetTiltAppliesOptimisticTiltImmediately) {
